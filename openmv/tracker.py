@@ -25,6 +25,7 @@ DEBUG_ONLY_DELTA = False
 DEBUG_BINARY = False       # 调试：True 时帧缓冲显示二值图（白=当前阈值认为的目标）
 
 LOST_TOLERANCE = 5        # 连续丢帧超过它才放弃上次位置（防纸边抢目标）
+MAX_JUMP = 70             # 一帧内球允许跳动的最大像素；超出视为纸边/背景误抓
 
 uart = UART(3, 9600, timeout=10)   # H7：UART3 = P4(TX)/P5(RX)
 
@@ -101,7 +102,8 @@ def find_ball(img):
                 pixels_threshold=MIN_PIXELS,
                 area_threshold=MIN_PIXELS, merge=True)
             best_rect = None
-            best_score = -1
+            best_rank = -1.0
+            best_score = 0
             for b in blobs:
                 rect = field(b, 'rect')
                 pixels = field(b, 'pixels')
@@ -114,8 +116,27 @@ def find_ball(img):
                     continue
                 if pixels < MIN_FILL * w * h:
                     continue
-                if pixels > best_score:
-                    best_rect, best_score = rect, pixels
+
+                cx = x + w / 2
+                cy = y + h / 2
+                if last_cx is not None:
+                    dx = cx - last_cx
+                    dy = cy - last_cy
+                    d2 = dx * dx + dy * dy
+                    if d2 > MAX_JUMP * MAX_JUMP:
+                        continue          # 离上一帧太远：纸边/背景，不要
+                    rank = pixels / (1.0 + d2 / 400.0)
+                else:
+                    # 初次锁定：靠近画面中心的块优先，避免一上电锁到纸边/背景
+                    dx = cx - W / 2
+                    dy = cy - H / 2
+                    d2 = dx * dx + dy * dy
+                    rank = pixels / (1.0 + d2 / 900.0)
+
+                if rank > best_rank:
+                    best_rect = rect
+                    best_rank = rank
+                    best_score = pixels
             if best_rect is not None:
                 x, y, w, h = best_rect
                 return x + w / 2, y + h / 2, w / 2, best_score
