@@ -2,7 +2,7 @@
 
 **基于 OpenMV + STM32 的二自由度视觉伺服云台**
 
-摄像头识别绿色小球 → 计算它偏离画面中心多少 → 串口发出"往哪边、多快"的指令 → STM32 解析并驱动两只 25 KG 舵机 → 云台转动后画面变化，继续修正。主循环约 **46 fps**，带一路独立的角度遥测，能在电脑上实时看到两轴波形。
+摄像头识别目标（当前版本：银白色反光钢球；早期版本：绿色小球）→ 计算它偏离画面中心多少 → 串口发出"往哪边、多快"的指令 → STM32 解析并驱动两只 25 KG 舵机 → 云台转动后画面变化，继续修正。主循环约 **46 fps**，带一路独立的角度遥测，能在电脑上实时看到两轴波形。
 
 `OpenMV H7` · `STM32F103C8T6` · `MicroPython` · `C` · `UART` · `PWM`
 
@@ -14,16 +14,31 @@
   <tr>
     <td align="center" width="40%">
       <img src="media/waveform-demo.gif" width="300" alt="实物与两轴角度波形"><br>
-      <sub>实物云台 + 双轴角度波形 · <a href="media/waveform-demo.mp4">完整视频（8.6 s）</a></sub>
+      <sub>实物云台 + 双轴角度波形（早期绿色小球版本） · <a href="media/waveform-demo.mp4">完整视频（8.6 s）</a></sub>
     </td>
     <td align="center" width="60%">
       <img src="media/openmv-tracking-demo.gif" width="430" alt="OpenMV IDE 实时跟踪"><br>
-      <sub>OpenMV IDE 实时跟踪 · <a href="media/openmv-tracking-demo.mp4">完整录屏（17.5 s）</a></sub>
+      <sub>OpenMV IDE 实时跟踪（早期绿色小球版本） · <a href="media/openmv-tracking-demo.mp4">完整录屏（17.5 s）</a></sub>
     </td>
   </tr>
 </table>
 
-左边是实际搭起来的云台：蓝色 3D 打印支架上装着 OpenMV、水平舵机和俯仰舵机，电脑上是两轴指令角度的实时波形。右边是 OpenMV IDE 的帧缓冲区，红色矩形和十字标出的是绿色小球。
+左边是实际搭起来的云台：蓝色 3D 打印支架上装着 OpenMV、水平舵机和俯仰舵机，电脑上是两轴指令角度的实时波形。右边是 OpenMV IDE 的帧缓冲区，红色矩形和十字标出的是绿色小球（早期版本）。
+
+## 最新进展：银白色反光钢球（2026-12）
+
+实测已经能稳定追踪银白色钢球，当前 `openmv/tracker.py` 是钢球版本。
+
+- 目标从绿色小球换成银白色反光钢球，相机改为 **GRAYSCALE**，不再依赖 Lab 颜色阈值；
+- 用 `find_blobs([(0, GRAY_MAX)])` 在 A4 纸背景上找暗色块，`GRAY_MAX = 75`；
+- `SEARCH_ROI = (10, 10, 220, 250)` 把纸边和环境排除在搜索范围外；
+- `MIN_FILL = 0.55`、`MIN_PIXELS = 15`、`R_MIN = 2`、`R_MAX = 50` 过滤纸面碎块和阴影；
+- `LOST_TOLERANCE = 5` 保留上一帧位置，减少纸边抢目标；
+- 云台协议、STM32 帧解析、PWM 和遥测**完全没有改**，视觉端换目标不影响下位机。
+
+钢球最难的是反光高光和纸面折痕：高光会让球只被识别成半块，纸面阴影又容易被当成球。当前版本靠灰度阈值、搜索区域、尺寸/填充率过滤和现场打光把这两类问题压住。
+
+> 下面的 GIF、视频和报告是早期**绿色小球**版本；钢球版实拍后面补上。两版的控制链路完全相同。
 
 ## 先看这几件事
 
@@ -31,10 +46,11 @@
 - **修过一个很隐蔽的丢帧 bug**：STM32 原来只有一个接收字节变量，3 字节的帧到了以后只剩最后一个 `0x0A`，主循环看起来“完全没反应”。改成中断组帧、主循环取整帧之后才正常。
 - **视觉闭环跑在实机上**：约 46 fps，图像旋转 90° 让水平/俯仰解耦，死区加两档速度控制，没有硬套 PID。
 - **调参有数据**：独立 USART2 把两轴角度发到电脑，波形窗口能看到一帧一步的台阶、死区停顿和限位削平。
+- **目标换过、链路没换**：从绿色小球（Lab 阈值）到银白色钢球（灰度阈值 + ROI/形状过滤），串口协议、STM32 解析和 PWM 全部复用，只重新调视觉端。
 
 ## 这个项目做了什么
 
-- OpenMV 负责“看”：QVGA 采集、Lab 阈值分割、`find_blobs` 找绿色小球、算质心与画面中心的像素偏差。
+- OpenMV 负责“看”：QVGA 采集；当前钢球版本用灰度阈值 + `find_blobs` 找暗色块，早期绿色小球版本用 Lab 阈值；两者都算质心与画面中心的像素偏差。
 - STM32 负责“转”：USART1 接收 3 字节指令帧，按帧累加水平/俯仰角度，输出两路 50 Hz PWM 驱动 25 KG 舵机。
 - 两轴解耦：图像先旋转 90°，让画面的左右对应云台水平轴、上下对应俯仰轴。
 - 控制方式：死区 + 快慢两档的离散比例控制，一帧走一步；没有堆 PID，参数少、行为可解释。
@@ -44,7 +60,7 @@
 
 ```mermaid
 flowchart LR
-    Ball["绿色小球"] --> Cam["OpenMV H7<br/>Lab 阈值 + 色块检测"]
+    Ball["目标（钢球/绿球）"] --> Cam["OpenMV H7<br/>灰度/颜色阈值 + 色块"]
     Cam -->|UART3 9600 / 3 字节帧| MCU["STM32F103C8T6<br/>帧解析 / 角度累加 / PWM"]
     MCU --> Pan["水平舵机"]
     MCU --> Tilt["俯仰舵机"]
@@ -81,9 +97,9 @@ flowchart LR
 
 ### 1. 视觉端：像素偏差就是控制误差
 
-程序在 QVGA（320×240）下工作，上电先预热约 2 秒，然后锁定自动增益、白平衡和曝光。锁定这一步很关键：阈值是一组固定的 Lab 数值，曝光如果每帧都变，同一个物体的颜色就会漂。
+程序在 QVGA（320×240）下工作，上电先预热约 2 秒，然后锁定自动增益、白平衡和曝光。锁定这一步很关键：阈值是一组固定的灰度/颜色数值，曝光如果每帧都变，同一个物体的亮度/颜色就会漂。
 
-绿色目标的阈值为 `(30, 80, -60, 5, 20, 28)`，在实验室光线下用阈值编辑器现场框出来。`find_blobs` 只取像素数最大的色块，计算质心 `(cx, cy)`，偏差为：
+当前钢球版本工作在 GRAYSCALE，阈值是 `(0, GRAY_MAX)`，`GRAY_MAX = 75`；早期绿色小球版本工作在 RGB565，Lab 阈值为 `(30, 80, -60, 5, 20, 28)`。两者都用 `find_blobs` 取像素数最大的色块，计算质心 `(cx, cy)`，偏差为：
 
 ```text
 ex = cx - 图像宽度/2
@@ -91,6 +107,8 @@ ey = cy - 图像高度/2
 ```
 
 这里没有把像素换算成角度，而是直接把 `(ex, ey)` 交给后续控制。视觉闭环会把误差一点点压到死区内，因此舵机的线性度、安装偏角都不需要单独建模。
+
+钢球版本额外用 `SEARCH_ROI`、`MIN_FILL` 和 `R_MIN/R_MAX` 过滤纸边、折痕和阴影；具体过程见调试实录 ⑧。
 
 ### 2. 图像旋转：让两个轴真正分开
 
@@ -193,17 +211,31 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 试过把快档步长加到 2.0°/帧（水平）和 1.5°/帧（俯仰），上限能到 90°/s 左右，但中心附近更容易过冲，和死区、延迟一起引起来回摆。更根本的办法是估计球的速度做前馈，让云台提前往球要去的方向走，而不是等偏差出现再追；这次先把基础闭环调稳，前馈留作下一步。
 
+### ⑧ 钢球版本：反光高光、纸面阴影和光照变化
+
+把目标从绿色小球换成银白色反光钢球后，原来的 Lab 颜色阈值直接失效，只能改灰度。实际遇到三类问题：
+
+- **反光高光**：球的上半部分比阈值亮，色块只剩左下角；把 `GRAY_MAX` 调大又会把纸面阴影带进来。
+- **纸面折痕/阴影**：A4 纸边缘和折痕被当成暗色块，云台会追着阴影跑；靠 `SEARCH_ROI`、`R_MAX`、`MIN_FILL` 和把纸压平/打光把误判压下去。
+- **光照变化**：晚上只有灯光、下午有阳光 + 灯光，同一个 `GRAY_MAX` 表现完全不同。脚本上电预热 2 秒后锁曝光，所以必须在最终光照下重新调阈值，并尽量固定光源。
+
+最终通过灰度阈值 + 搜索区域 + 尺寸/填充率过滤，钢球版本能稳定跟踪；串口协议和 STM32 端一行没改。
+
 ## 参数与协议
 
-### 视觉参数
+### 视觉参数（当前钢球版本）
 
 | 项目 | 值 |
 |---|---|
-| 分辨率 / 格式 | QVGA 320×240，RGB565 |
-| 绿色阈值（Lab） | `(30, 80, -60, 5, 20, 28)` |
-| 色块过滤 | `pixels_threshold=100`，`area_threshold=100`，`merge=True` |
+| 分辨率 / 格式 | QVGA 320×240，GRAYSCALE |
+| 暗色阈值 | `(0, GRAY_MAX)`，`GRAY_MAX = 75` |
+| 色块过滤 | `pixels_threshold=15`，`MIN_FILL=0.55`，`R_MIN=2`，`R_MAX=50` |
+| 搜索区域 | `SEARCH_ROI = (10, 10, 220, 250)` |
+| 丢帧容忍 | `LOST_TOLERANCE = 5` |
 | 图像旋转 | `ROTATE_270`，输出 240×320 |
 | 主循环帧率 | 约 46 fps |
+
+> 早期绿色小球版本用 RGB565 + Lab 阈值 `(30, 80, -60, 5, 20, 28)`，代码在 git 历史里。
 
 ### 控制参数
 
@@ -233,7 +265,7 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 ```text
 .
 ├── openmv/
-│   └── tracker.py                  # OpenMV 视觉端主程序（MicroPython, csi 接口）
+│   └── tracker.py                  # OpenMV 视觉端主程序（当前钢球版本）
 ├── stm32/
 │   ├── openmv_tracking_gimbal.uvprojx   # Keil MDK5 工程
 │   ├── User/main.c                 # 帧解析、角度累加、PWM、遥测
@@ -252,7 +284,7 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 ### OpenMV 端
 
 1. 固件需要 **5.x**（本项目使用 5.1.1，`csi` 接口；4.x 固件需要把 `csi` 换成 `sensor` 写法）。
-2. 打开 `openmv/tracker.py`，用 OpenMV IDE 的阈值编辑器按现场光线重新调 `GREEN_THRESHOLD`。
+2. 当前 `openmv/tracker.py` 是钢球版本：把 A4 纸压平、光照固定，用灰度直方图/阈值编辑器调 `GRAY_MAX`，再按纸面位置调 `SEARCH_ROI`；早期绿色小球版本在 git 历史里。
 3. 确认 `UART(3, 9600)` 与 STM32 一致，运行脚本，帧缓冲区里应看到红框和十字。
 
 ### STM32 端
@@ -269,20 +301,21 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 ## 结果与不足
 
-- 正常速度移动的小球可以稳定跟踪，红框和十字能持续套住目标；
+- 银白色钢球在 A4 纸背景上可以稳定跟踪，红框和十字能持续套住目标；
+- 反光高光和纸面折痕仍是主要干扰，需要靠打光、`SEARCH_ROI` 和尺寸/填充率过滤；换光照要重新调 `GRAY_MAX`；
 - 46 fps 下水平快档约 55°/s、慢档约 14°/s，俯仰快档约 46°/s、慢档约 9°/s；
 - 球速超过云台最大角速度时会出画，下一步准备加速度前馈；
 - 水平轴在目标静止时仍有轻微抖动，控制参数只能解释一部分，机械间隙和供电质量也占很大比重；
-- 没有角度反馈，STM32 只知道指令角度，不知道舵机实际到了哪里；颜色阈值固定，换环境需要重调；
+- 没有角度反馈，STM32 只知道指令角度，不知道舵机实际到了哪里；灰度阈值固定，换环境需要重调；
 - 目标丢失后只会停住，不会主动搜索。
 
 ## 完整报告
 
-更详细的设计、调试过程和数据整理在：[docs/project-report.pdf](docs/project-report.pdf)（12 页）。
+更详细的设计、调试过程和数据整理在：[docs/project-report.pdf](docs/project-report.pdf)（12 页）。报告基于早期绿色小球版本，钢球版本的差异见上方“最新进展”。
 
 ## English Summary
 
-A 2-DOF visual-servo gimbal built with OpenMV H7 and STM32F103C8T6. The camera detects a green ball with a Lab threshold, computes the pixel offset from the image center, and sends a 3-byte command frame over UART. The STM32 assembles frames in the RX interrupt, applies angle increments with a dead zone and two speed levels, and drives two 25 kg servos at 50 Hz. The loop runs at about 46 fps; a separate USART2 telemetry link streams both axis angles to a PC waveform window.
+A 2-DOF visual-servo gimbal built with OpenMV H7 and STM32F103C8T6. The current version detects a silver steel ball with a grayscale threshold and ROI/shape filters; the early version detected a green ball with a Lab threshold. It computes the pixel offset from the image center and sends a 3-byte command frame over UART. The STM32 assembles frames in the RX interrupt, applies angle increments with a dead zone and two speed levels, and drives two 25 kg servos at 50 Hz. The loop runs at about 46 fps; a separate USART2 telemetry link streams both axis angles to a PC waveform window.
 
 ---
 
