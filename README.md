@@ -2,7 +2,7 @@
 
 **基于 OpenMV + STM32 的二自由度视觉舵机云台**
 
-摄像头识别目标（当前版本：银白色反光钢球；早期版本：绿色小球）→ 计算它偏离画面中心多少 → 串口发出"往哪边、多快"的指令 → STM32 解析并驱动两只 25 KG 舵机 → 云台转动后画面变化，继续修正。主循环约 **46 fps**，带一路独立的角度遥测，能在电脑上实时看到两轴波形。
+摄像头识别目标（当前版本：银白色反光钢球 + 48×48 AI 分类确认；早期版本：绿色小球）→ 计算它偏离画面中心多少 → 串口发出"往哪边、多快"的指令 → STM32 解析并驱动两只 25 KG 舵机 → 云台转动后画面变化，继续修正。日常跟踪约 **40+ fps**，AI 只在首次锁定/丢球重找时运行；带一路独立的角度遥测，能在电脑上实时看到两轴波形。
 
 `OpenMV H7` · `STM32F103C8T6` · `MicroPython` · `C` · `UART` · `PWM`
 
@@ -21,7 +21,7 @@
   </tr>
 </table>
 
-纸面上是银白色钢球，右侧是云台；当前 `openmv/tracker.py` 就是这段视频里的版本。
+纸面上是银白色钢球，右侧是云台；当前 `openmv/tracker.py` 就是这段视频里的版本（AI 确认在后台运行，画面上的跟踪行为不变）。
 
 ### 早期版本：绿色小球
 
@@ -40,19 +40,33 @@
 
 左边是实际搭起来的云台：蓝色 3D 打印支架上装着 OpenMV、水平舵机和俯仰舵机，电脑上是两轴指令角度的实时波形。右边是 OpenMV IDE 的帧缓冲区，红色矩形和十字标出的是绿色小球（早期版本）。
 
-## 最新进展：银白色反光钢球（2026-12）
+## 最新进展：银白色反光钢球 + AI 确认（2026-12）
 
-实测已经能稳定追踪银白色钢球，当前 `openmv/tracker.py` 是钢球版本。
+实测已经能稳定追踪银白色钢球；当前 `openmv/tracker.py` 在灰度色块跟踪之外，又加了一层 48×48 AI 分类确认。
 
 - 目标从绿色小球换成银白色反光钢球，相机改为 **GRAYSCALE**，不再依赖 Lab 颜色阈值；
 - 用 `find_blobs([(0, GRAY_MAX)])` 在 A4 纸背景上找暗色块，`GRAY_MAX = 75`；
-- `SEARCH_ROI = (10, 10, 220, 250)` 把纸边和环境排除在搜索范围外；
-- `MIN_FILL = 0.55`、`MIN_PIXELS = 15`、`R_MIN = 2`、`R_MAX = 50` 过滤纸面碎块和阴影；
-- `LOST_TOLERANCE = 5` 保留上一帧位置，减少纸边抢目标；
-- `MAX_JUMP = 70` 做距离门控，且初始锁定优先画面中心，避免把纸边/背景当成球；
+- `SEARCH_ROI = (2, 2, 236, 316)` 接近全画面，避免球走到边缘就找不到；
+- `MIN_FILL = 0.55`、`MIN_PIXELS = 18`、`R_MIN = 2`、`R_MAX = 24` 过滤纸面碎块、阴影和过大的背景块；
+- `LOST_TOLERANCE = 10` 保留上一帧位置，`HOLD_ON_LOSS = 8` 在短暂丢球时沿用上次指令；
+- `MAX_JUMP = 110` 做距离门控，且初始锁定优先画面中心，避免把纸边/背景当成球；
+- 摄像头旋转 90°（`ROTATE_90`）并开启 `FLIP_V`，适配当前 180° 安装方向；
 - 云台协议、STM32 帧解析、PWM 和遥测**完全没有改**，视觉端换目标不影响下位机。
 
-钢球最难的是反光高光和纸面折痕：高光会让球只被识别成半块，纸面阴影又容易被当成球。当前版本靠灰度阈值、搜索区域、尺寸/填充率过滤、距离门控和现场打光把这两类问题压住。
+钢球最难的是反光高光和纸面折痕：高光会让球只被识别成半块，纸面阴影又容易被当成球。当前版本靠灰度阈值、搜索区域、尺寸/填充率过滤、距离门控和现场打光把这两类问题压住；但重新找球时，纸边仍偶尔会被当成候选。
+
+### AI 确认：色块负责“跟”，分类器负责“别锁错”
+
+为此在 `openmv/tracker.py` 里加了一个很小的二分类器：
+
+- 平时仍然只用灰度色块，保证 40+ fps；
+- 首次锁定或丢球重找时，把候选色块周围裁成 **48×48 灰度图**，送 `ml.Model` 分类；
+- 只有 `ball` 类分数 ≥ `AI_CONFIRM = 0.60` 才锁定；被拒候选会清掉历史位置，并冷却 `AI_RETRY_COOLDOWN = 15` 帧再试；
+- 程序启动后的前 20 帧内，被拒候选会保存到 `/sdcard/reject/`，方便回看框到了什么；
+- 模型加载失败或 `AI_ON = False` 时自动退回纯色块，不影响云台基本功能；
+- 模型文件 `trained.tflite` 不放进仓库（与光照/相机相关），按“如何复现”自己训练后放到 SD 卡根目录。
+
+> `openmv/tracker_gray.py` 是同一套灰度色块逻辑的无 AI 版本，不需要模型，便于对比和现场兜底。
 
 > 银白色钢球实拍是当前版本；绿色小球 GIF、视频和报告是早期版本。两版控制链路完全相同。
 
@@ -60,13 +74,14 @@
 
 - **协议是按实际时序推出来的**：9600 下每字节约 1.04 ms，3 字节帧约 3.1 ms；帧格式、帧尾和坏帧重同步不是随便定的，而是要让接收端在丢字节时也能自己对齐。
 - **修过一个很隐蔽的丢帧 bug**：STM32 原来只有一个接收字节变量，3 字节的帧到了以后只剩最后一个 `0x0A`，主循环看起来“完全没反应”。改成中断组帧、主循环取整帧之后才正常。
-- **视觉闭环跑在实机上**：约 46 fps，图像旋转 90° 让水平/俯仰解耦，死区加两档速度控制，没有硬套 PID。
+- **视觉闭环跑在实机上**：日常跟踪约 40+ fps，图像旋转 90° 让水平/俯仰解耦，死区加两档速度控制，没有硬套 PID。
+- **AI 只做确认，不逐帧跑**：平时色块跟踪；首次锁定/丢球重找时才用 48×48 分类器确认候选，模型缺失时自动退回纯色块。
 - **调参有数据**：独立 USART2 把两轴角度发到电脑，波形窗口能看到一帧一步的台阶、死区停顿和限位削平。
 - **目标换过、链路没换**：从绿色小球（Lab 阈值）到银白色钢球（灰度阈值 + ROI/形状过滤），串口协议、STM32 解析和 PWM 全部复用，只重新调视觉端。
 
 ## 这个项目做了什么
 
-- OpenMV 负责“看”：QVGA 采集；当前钢球版本用灰度阈值 + `find_blobs` 找暗色块，早期绿色小球版本用 Lab 阈值；两者都算质心与画面中心的像素偏差。
+- OpenMV 负责“看”：QVGA 采集；当前钢球版本用灰度阈值 + `find_blobs` 找暗色块，首次锁定/重找时再用 48×48 AI 分类器确认候选；早期绿色小球版本用 Lab 阈值；两者都算质心与画面中心的像素偏差。
 - STM32 负责“转”：USART1 接收 3 字节指令帧，按帧累加水平/俯仰角度，输出两路 50 Hz PWM 驱动 25 KG 舵机。
 - 两轴解耦：图像先旋转 90°，让画面的左右对应云台水平轴、上下对应俯仰轴。
 - 控制方式：死区 + 快慢两档的离散比例控制，一帧走一步；没有堆 PID，参数少、行为可解释。
@@ -76,7 +91,7 @@
 
 ```mermaid
 flowchart LR
-    Ball["目标（钢球/绿球）"] --> Cam["OpenMV H7<br/>灰度/颜色阈值 + 色块"]
+    Ball["目标（钢球/绿球）"] --> Cam["OpenMV H7<br/>灰度/颜色阈值 + 色块<br/>AI 确认（锁定/重找）"]
     Cam -->|UART3 9600 / 3 字节帧| MCU["STM32F103C8T6<br/>帧解析 / 角度累加 / PWM"]
     MCU --> Pan["水平舵机"]
     MCU --> Tilt["俯仰舵机"]
@@ -90,7 +105,7 @@ flowchart LR
 
 | 模块 | 型号 / 参数 | 作用 |
 |---|---|---|
-| 视觉 | OpenMV H7，固件 5.1.1 | 图像采集、色块识别、偏差计算 |
+| 视觉 | OpenMV H7，固件 5.1.1 | 图像采集、色块识别、AI 确认、偏差计算 |
 | 主控 | STM32F103C8T6，72 MHz | 串口帧解析、角度累加、PWM 输出 |
 | 执行 | DSSERVO 25 KG 数字舵机 ×2 | 水平（PAN）、俯仰（TILT） |
 | 电源 | 外部 6 V，建议 ≥5 A | 舵机独立供电，与主控共地 |
@@ -124,14 +139,14 @@ ey = cy - 图像高度/2
 
 这里没有把像素换算成角度，而是直接把 `(ex, ey)` 交给后续控制。视觉闭环会把误差一点点压到死区内，因此舵机的线性度、安装偏角都不需要单独建模。
 
-钢球版本额外用 `SEARCH_ROI`、`MIN_FILL`、`R_MIN/R_MAX` 和 `MAX_JUMP` 距离门控过滤纸边、折痕和阴影；具体过程见调试实录 ⑧。
+钢球版本额外用 `SEARCH_ROI`、`MIN_FILL`、`R_MIN/R_MAX` 和 `MAX_JUMP` 距离门控过滤纸边、折痕和阴影；具体过程见调试实录 ⑧。首次锁定/重找时还会用 48×48 AI 分类器确认候选，见下一节。
 
 ### 2. 图像旋转：让两个轴真正分开
 
 摄像头在云台支架上是横着装的，原始画面的“左右”并不对应云台的水平轴。代码在 `snapshot()` 之后立即旋转 90°：
 
 ```python
-img = csi0.snapshot().scale(hint=image.ROTATE_270)
+img = csi0.snapshot().scale(hint=image.ROTATE_90)
 ```
 
 旋转后画面变成 240×320，中心自动变成 `(120, 160)`。如果不做这一步，水平偏差会去驱动俯仰，两个轴互相打架。
@@ -182,6 +197,18 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 两条曲线就是两轴的指令角度。它不能代替编码器，但用来观察“指令有没有发出去、速度快慢、死区停顿、限位削平”非常直观。
 
+### 7. AI 确认：只在锁定/重找时跑一次
+
+`openmv/tracker.py` 保留了纯色块的主循环，AI 只负责“这个候选是不是球”：
+
+1. `find_ball()` 先按灰度阈值、尺寸、填充率和距离门控选出最佳候选；
+2. 如果当前还没有锁定（`confirmed == False`），把候选周围裁成 48×48 灰度图；
+3. 用 `ml.Model("/sdcard/trained.tflite", load_to_fb=True)` 推理，取 `ball` 类分数；
+4. 分数 ≥ `AI_CONFIRM`（默认 0.60）才置 `confirmed = True`，之后继续用色块逐帧跟踪；
+5. 分数不够就清掉历史位置，冷却 15 帧再试；程序启动后的前 20 帧内，被拒候选会保存到 `/sdcard/reject/`，方便排查。
+
+模型加载失败时 `ai_ready = False`，程序自动退回纯色块。这样平时没有额外推理开销，只有首次锁定或丢球重找时会多一次 48×48 分类延迟。
+
 ## 调试实录：真正花时间的地方
 
 这部分是项目里最耗时间的环节，也是我认为最能说明“确实自己动手做过”的地方。
@@ -223,7 +250,7 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 ### ⑦ 球一快就跟不上
 
-云台的最大角速度由“每帧步长 × 帧率”决定：快档 1.2°/帧、46 fps，约 55°/s；慢档 0.3°/帧，约 14°/s。球一快，镜头就跟不上，球逐渐跑到画面边缘，最后出画。
+云台的最大角速度由“每帧步长 × 帧率”决定：按早期实测 46 fps 计算，快档 1.2°/帧约 55°/s；慢档 0.3°/帧，约 14°/s。球一快，镜头就跟不上，球逐渐跑到画面边缘，最后出画。
 
 试过把快档步长加到 2.0°/帧（水平）和 1.5°/帧（俯仰），上限能到 90°/s 左右，但中心附近更容易过冲，和死区、延迟一起引起来回摆。更根本的办法是估计球的速度做前馈，让云台提前往球要去的方向走，而不是等偏差出现再追；这次先把基础闭环调稳，前馈留作下一步。
 
@@ -240,18 +267,22 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 ## 参数与协议
 
-### 视觉参数（当前钢球版本）
+### 视觉参数（当前 AI 确认版本）
 
 | 项目 | 值 |
 |---|---|
 | 分辨率 / 格式 | QVGA 320×240，GRAYSCALE |
 | 暗色阈值 | `(0, GRAY_MAX)`，`GRAY_MAX = 75` |
-| 色块过滤 | `pixels_threshold=15`，`MIN_FILL=0.55`，`R_MIN=2`，`R_MAX=50` |
-| 搜索区域 | `SEARCH_ROI = (10, 10, 220, 250)` |
-| 丢帧容忍 | `LOST_TOLERANCE = 5` |
-| 距离门控 | `MAX_JUMP = 70`，初始锁定偏画面中心 |
-| 图像旋转 | `ROTATE_270`，输出 240×320 |
-| 主循环帧率 | 约 46 fps |
+| 色块过滤 | `pixels_threshold=18`，`MIN_FILL=0.55`，`R_MIN=2`，`R_MAX=24` |
+| 搜索区域 | `SEARCH_ROI = (2, 2, 236, 316)` |
+| 丢帧容忍 | `LOST_TOLERANCE = 10`，`HOLD_ON_LOSS = 8` |
+| 距离门控 | `MAX_JUMP = 110`，初始锁定偏画面中心 |
+| 图像旋转 | `ROTATE_90` + `FLIP_V=True`（摄像头 180°） |
+| AI 模型 | `/sdcard/trained.tflite`，48×48 灰度，`AI_CONFIRM = 0.60` |
+| 曝光 / 增益 | 固定 21450 µs / 20 dB，`TARGET_MEDIAN = 105` |
+| 主循环帧率 | 约 40+ fps；AI 只在锁定/重找时运行 |
+
+> `openmv/tracker_gray.py` 是无 AI 的纯灰度版：`R_MAX=40`、`SEARCH_ROI=(10,10,220,250)`、`LOST_TOLERANCE=5`、`MAX_JUMP=110`、`ROTATE_90`，控制参数 DEAD 20/15、FAST 35/30。
 
 > 早期绿色小球版本用 RGB565 + Lab 阈值 `(30, 80, -60, 5, 20, 28)`，代码在 git 历史里。
 
@@ -259,8 +290,8 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 | 项目 | 水平（PAN） | 垂直（TILT） |
 |---|---|---|
-| 死区 | 20 px | 15 px |
-| 快档阈值 | 35 px | 30 px |
+| 死区 | 25 px | 20 px |
+| 快档阈值 | 30 px | 26 px |
 | 快档步长 | 1.2°/帧 ≈ 55°/s | 1.0°/帧 ≈ 46°/s |
 | 慢档步长 | 0.3°/帧 ≈ 14°/s | 0.2°/帧 ≈ 9°/s |
 | 角度范围 | 0°~180° | 0°~180° |
@@ -283,7 +314,9 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 ```text
 .
 ├── openmv/
-│   └── tracker.py                  # OpenMV 视觉端主程序（当前钢球版本）
+│   ├── tracker.py                  # 当前主程序：灰度色块 + AI 确认
+│   ├── tracker_gray.py             # 纯灰度色块版（无模型，备用/对比）
+│   └── capture_patches_manual.py   # 采集 48×48 分类训练图
 ├── stm32/
 │   ├── openmv_tracking_gimbal.uvprojx   # Keil MDK5 工程
 │   ├── User/main.c                 # 帧解析、角度累加、PWM、遥测
@@ -302,8 +335,16 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 ### OpenMV 端
 
 1. 固件需要 **5.x**（本项目使用 5.1.1，`csi` 接口；4.x 固件需要把 `csi` 换成 `sensor` 写法）。
-2. 当前 `openmv/tracker.py` 是钢球版本：把 A4 纸压平、光照固定，用灰度直方图/阈值编辑器调 `GRAY_MAX`，再按纸面位置调 `SEARCH_ROI`；早期绿色小球版本在 git 历史里。
-3. 确认 `UART(3, 9600)` 与 STM32 一致，运行脚本，帧缓冲区里应看到红框和十字。
+2. 选版本：
+   - `openmv/tracker.py`：当前 AI 确认版，需要 `trained.tflite`；
+   - `openmv/tracker_gray.py`：纯灰度色块版，不需要模型。
+3. 训练 AI 模型（可选）：
+   - 运行 `openmv/capture_patches_manual.py`，`MODE="pos"` 时把球放进画面中心红框，近/中/远、中心/边缘各采一段；`MODE="neg"` 时把球拿开，对着纸面、纸边、阴影、反光、手、书架采 800+ 张；
+   - 把 SD 卡里的 `patches6/pos` 重命名为 `ball`、`patches6/neg` 重命名为 `background`（或训练时把正类标签设为 `ball`），再训练 48×48 灰度分类模型；代码按 `ball` 标签取分数；
+   - 用 OpenMV IDE 的 Dataset Editor / 模型训练功能导出 `trained.tflite`，放到 SD 卡根目录 `/sdcard/trained.tflite`；
+   - 没有模型或加载失败时，`tracker.py` 会自动退回纯色块。
+4. 把 A4 纸压平、光照固定，用灰度直方图/阈值编辑器调 `GRAY_MAX`，再按纸面位置调 `SEARCH_ROI`；曝光/增益在文件顶部固定。
+5. 确认 `UART(3, 9600)` 与 STM32 一致，运行脚本，帧缓冲区里应看到红圈和十字。
 
 ### STM32 端
 
@@ -319,10 +360,12 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 ## 结果与不足
 
-- 银白色钢球在 A4 纸背景上可以稳定跟踪，红框和十字能持续套住目标；
-- 纸边/背景误判通过 `SEARCH_ROI`、尺寸/填充率过滤和 `MAX_JUMP` 距离门控压住；
-- 反光高光和纸面折痕仍是主要干扰，需要靠打光、`SEARCH_ROI` 和尺寸/填充率过滤；换光照要重新调 `GRAY_MAX`；
-- 46 fps 下水平快档约 55°/s、慢档约 14°/s，俯仰快档约 46°/s、慢档约 9°/s；
+- 银白色钢球在 A4 纸背景上可以稳定跟踪，红框/红圈和十字能持续套住目标；
+- 纸边/背景误判通过 `SEARCH_ROI`、尺寸/填充率过滤、`MAX_JUMP` 距离门控和 AI 确认压住；
+- AI 只在首次锁定/丢球重找时运行，不拖慢日常色块跟踪；首次锁定会多一次 48×48 推理延迟；
+- 反光高光和纸面折痕仍是主要干扰，需要靠打光、`SEARCH_ROI` 和尺寸/填充率过滤；换光照要重新调 `GRAY_MAX`，必要时重新采图训练模型；
+- 模型文件不随仓库提供；模型与光照、相机强相关，换环境建议重新采集正负样本训练；
+- 40+ fps 下水平快档约 55°/s、慢档约 14°/s，俯仰快档约 46°/s、慢档约 9°/s；
 - 球速超过云台最大角速度时会出画，下一步准备加速度前馈；
 - 水平轴在目标静止时仍有轻微抖动，控制参数只能解释一部分，机械间隙和供电质量也占很大比重；
 - 没有角度反馈，STM32 只知道指令角度，不知道舵机实际到了哪里；灰度阈值固定，换环境需要重调；
@@ -330,11 +373,11 @@ A1=(?<pan>[0-9.-]+) A2=(?<tilt>[0-9.-]+)
 
 ## 完整报告
 
-更详细的设计、调试过程和数据整理在：[docs/project-report.pdf](docs/project-report.pdf)（12 页）。报告基于早期绿色小球版本，钢球版本的差异见上方“最新进展”。
+更详细的设计、调试过程和数据整理在：[docs/project-report.pdf](docs/project-report.pdf)（12 页）。报告基于早期绿色小球版本，钢球版本、AI 确认和当前代码的差异见上方“最新进展”。
 
 ## English Summary
 
-A 2-DOF visual-servo gimbal built with OpenMV H7 and STM32F103C8T6. The current version detects a silver steel ball with a grayscale threshold and ROI/shape filters; the early version detected a green ball with a Lab threshold. It computes the pixel offset from the image center and sends a 3-byte command frame over UART. The STM32 assembles frames in the RX interrupt, applies angle increments with a dead zone and two speed levels, and drives two 25 kg servos at 50 Hz. The loop runs at about 46 fps; a separate USART2 telemetry link streams both axis angles to a PC waveform window.
+A 2-DOF visual-servo gimbal built with OpenMV H7 and STM32F103C8T6. The current version detects a silver steel ball with a grayscale threshold and ROI/shape filters, and optionally confirms a candidate with a 48×48 TFLite classifier on first lock or reacquisition; the early version detected a green ball with a Lab threshold. It computes the pixel offset from the image center and sends a 3-byte command frame over UART. The STM32 assembles frames in the RX interrupt, applies angle increments with a dead zone and two speed levels, and drives two 25 kg servos at 50 Hz. The loop runs at about 40+ fps; a separate USART2 telemetry link streams both axis angles to a PC waveform window.
 
 ---
 
